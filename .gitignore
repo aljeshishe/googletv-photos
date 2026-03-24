@@ -1,0 +1,14 @@
+# Sensitive
+.env
+
+# Binaries / downloaded photos
+downloads/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# OS
+.DS_Store
