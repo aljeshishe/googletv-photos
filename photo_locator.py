@@ -8,10 +8,10 @@ Usage:
     python3 photo_locator.py urls.txt
 
 Input:  text file with one photo URL per line
-Output: results.csv and photos.kml in the same directory
+Output: <datetime>/results.csv and <datetime>/results.kml
 
 Requires:
-    pip install requests Pillow python-dotenv
+    uv sync
 
 Environment:
     OPENROUTER_API_KEY in .env file (same directory or parent)
@@ -20,23 +20,23 @@ Environment:
 import os
 import sys
 import csv
-import json
 import time
 import base64
-import hashlib
 import argparse
 import requests
 import concurrent.futures
-from io import BytesIO
+from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 from dotenv import load_dotenv
+from tqdm import tqdm
 
 # --- Config ---
 VISION_MODEL = "bytedance-seed/seed-2.0-mini"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 MAX_DOWNLOAD_WORKERS = 20
-MAX_VISION_WORKERS = 5
+MAX_VISION_WORKERS = 10
 NOMINATIM_DELAY = 1.1  # seconds between geocoding requests
 DOWNLOAD_TIMEOUT = 15
 VISION_TIMEOUT = 30
@@ -82,17 +82,14 @@ def download_photo(args):
 def download_all(urls):
     """Download all photos in parallel. Returns dict of {index: (url, bytes)}."""
     results = {}
-    total = len(urls)
     with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_DOWNLOAD_WORKERS) as ex:
-        futures = list(ex.map(download_photo, enumerate(urls)))
+        futures = {ex.submit(download_photo, (i, url)): i for i, url in enumerate(urls)}
+        for future in tqdm(concurrent.futures.as_completed(futures), total=len(urls), desc="Downloading"):
+            idx, url, data = future.result()
+            if data:
+                results[idx] = (url, data)
 
-    ok = 0
-    for idx, url, data in futures:
-        if data:
-            results[idx] = (url, data)
-            ok += 1
-
-    print(f"Downloaded: {ok}/{total} ({total - ok} unavailable)")
+    print(f"Downloaded: {len(results)}/{len(urls)} ({len(urls) - len(results)} unavailable)")
     return results
 
 
@@ -137,19 +134,22 @@ def identify_location(api_key, image_bytes, model=VISION_MODEL):
 
 
 def identify_all(api_key, photos, model=VISION_MODEL):
-    """Identify locations for all photos. Returns dict of {index: location_name}."""
+    """Identify locations for all photos in parallel. Returns dict of {index: location_name}."""
     results = {}
-    total = len(photos)
     items = sorted(photos.items())
 
-    for i, (idx, (url, data)) in enumerate(items):
-        location = identify_location(api_key, data, model=model)
-        results[idx] = location
-        if (i + 1) % 10 == 0 or i == 0:
-            print(f"  Identified {i + 1}/{total}...")
+    def _identify(item):
+        idx, (_url, data) = item
+        return idx, identify_location(api_key, data, model=model)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_VISION_WORKERS) as ex:
+        futures = {ex.submit(_identify, item): item[0] for item in items}
+        for future in tqdm(concurrent.futures.as_completed(futures), total=len(items), desc="Identifying"):
+            idx, location = future.result()
+            results[idx] = location
 
     identified = sum(1 for v in results.values() if v != "Unknown")
-    print(f"Identified: {identified}/{total} ({total - identified} unknown)")
+    print(f"Identified: {identified}/{len(photos)} ({len(photos) - identified} unknown)")
     return results
 
 
@@ -194,7 +194,7 @@ def geocode_all(locations):
     # Cache to avoid re-geocoding duplicate places
     cache = {}
 
-    for i, (idx, place) in enumerate(sorted(to_geocode.items())):
+    for idx, place in tqdm(sorted(to_geocode.items()), desc="Geocoding"):
         if place in cache:
             results[idx] = cache[place]
         else:
@@ -203,14 +203,16 @@ def geocode_all(locations):
                 results[idx] = (lat, lon)
                 cache[place] = (lat, lon)
             else:
-                print(f"  Failed to geocode: {place}")
+                tqdm.write(f"  Failed to geocode: {place}")
             time.sleep(NOMINATIM_DELAY)
-
-        if (i + 1) % 20 == 0:
-            print(f"  Geocoded {i + 1}/{total}...")
 
     print(f"Geocoded: {len(results)}/{total}")
     return results
+
+
+def make_maps_link(place):
+    """Create a Google Maps search link for a place name."""
+    return f"https://www.google.com/maps/search/{quote(place)}"
 
 
 def write_csv(filepath, urls, locations, coordinates):
@@ -226,8 +228,7 @@ def write_csv(filepath, urls, locations, coordinates):
 
             maps_link = ""
             if place != "Unknown":
-                place_encoded = place.replace(" ", "+").replace(",", "").replace("'", "")
-                maps_link = f"https://www.google.com/maps/search/{place_encoded}"
+                maps_link = make_maps_link(place)
 
             writer.writerow([
                 url,
@@ -253,9 +254,10 @@ def write_kml(filepath, urls, locations, coordinates):
         # Escape XML special chars in place name
         safe_place = place.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
+        maps_link = make_maps_link(place)
         placemarks.append(f'''  <Placemark>
     <name>{safe_place}</name>
-    <description><![CDATA[<a href="{url}s0">View Full Photo</a><br/><img src="{url}s400" width="400"/>]]></description>
+    <description><![CDATA[<a href="{url}s0">View Full Photo</a><br/><img src="{url}s400" width="400"/><br/><a href="{maps_link}">Google Maps</a>]]></description>
     <Point>
       <coordinates>{lon},{lat},0</coordinates>
     </Point>
@@ -279,16 +281,10 @@ def write_kml(filepath, urls, locations, coordinates):
 def main():
     parser = argparse.ArgumentParser(description="Identify locations in photos and export to CSV/KML")
     parser.add_argument("input", help="Text file with photo URLs (one per line)")
-    parser.add_argument("-o", "--output-dir", help="Output directory (default: same as input file)")
-    parser.add_argument("--csv", default="results.csv", help="CSV output filename (default: results.csv)")
-    parser.add_argument("--kml", default="photos.kml", help="KML output filename (default: photos.kml)")
-    parser.add_argument("--model", default=VISION_MODEL, help=f"Vision model (default: {VISION_MODEL})")
     args = parser.parse_args()
 
-    vision_model = args.model
-
     input_path = Path(args.input)
-    output_dir = Path(args.output_dir) if args.output_dir else input_path.parent
+    output_dir = input_path.parent / datetime.now().strftime("%Y%m%d_%H%M%S")
     output_dir.mkdir(parents=True, exist_ok=True)
 
     api_key = load_api_key()
@@ -307,8 +303,8 @@ def main():
         sys.exit(1)
 
     # Step 3: Identify locations
-    print(f"\nIdentifying locations using {vision_model}...")
-    locations = identify_all(api_key, photos, model=vision_model)
+    print(f"\nIdentifying locations using {VISION_MODEL}...")
+    locations = identify_all(api_key, photos)
 
     # Step 4: Geocode
     print(f"\nGeocoding locations...")
@@ -316,8 +312,8 @@ def main():
 
     # Step 5: Write outputs
     print(f"\nWriting outputs...")
-    csv_path = output_dir / args.csv
-    kml_path = output_dir / args.kml
+    csv_path = output_dir / "results.csv"
+    kml_path = output_dir / "results.kml"
 
     write_csv(csv_path, urls, locations, coordinates)
     write_kml(kml_path, urls, locations, coordinates)
@@ -332,7 +328,7 @@ def main():
     print(f"Downloaded:    {downloaded}")
     print(f"Identified:    {identified}")
     print(f"Geocoded:      {geocoded}")
-    print(f"Output:        {csv_path}, {kml_path}")
+    print(f"Output:        {output_dir}/")
 
 
 if __name__ == "__main__":
